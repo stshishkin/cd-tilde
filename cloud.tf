@@ -1,7 +1,7 @@
 resource "openstack_compute_keypair_v2" "key_tf" {
   name       = "key_tf-${var.telegram-chat}"
   region     = var.region
-  public_key = file("~/.ssh/id_rsa.pub")
+  public_key = file(pathexpand("~/.ssh/id_rsa.pub"))
 }
 
 resource "openstack_networking_router_v2" "router_tf" {
@@ -22,6 +22,28 @@ resource "openstack_networking_subnet_v2" "subnet_tf" {
 resource "openstack_networking_router_interface_v2" "router_interface_tf" {
   router_id = openstack_networking_router_v2.router_tf.id
   subnet_id = openstack_networking_subnet_v2.subnet_tf.id
+}
+
+resource "openstack_networking_secgroup_v2" "vpn_tf" {
+  name                 = "vpn_tf-${var.telegram-chat}"
+  description          = "OpenVPN access for chat ${var.telegram-chat}"
+  delete_default_rules = true
+}
+
+resource "openstack_networking_secgroup_rule_v2" "vpn_egress_ipv4_tf" {
+  direction         = "egress"
+  ethertype         = "IPv4"
+  security_group_id = openstack_networking_secgroup_v2.vpn_tf.id
+}
+
+resource "openstack_networking_secgroup_rule_v2" "vpn_ingress_ipv4_tf" {
+  direction         = "ingress"
+  ethertype         = "IPv4"
+  protocol          = "udp"
+  port_range_min    = var.openvpn_port
+  port_range_max    = var.openvpn_port
+  remote_ip_prefix  = "0.0.0.0/0"
+  security_group_id = openstack_networking_secgroup_v2.vpn_tf.id
 }
 
 resource "random_string" "random_name_server" {
@@ -54,6 +76,7 @@ resource "openstack_compute_instance_v2" "server_tf" {
   flavor_id         = openstack_compute_flavor_v2.flavor_server.id
   key_pair          = openstack_compute_keypair_v2.key_tf.id
   availability_zone = var.az_zone
+  security_groups   = [openstack_networking_secgroup_v2.vpn_tf.name]
   network {
     uuid = openstack_networking_network_v2.network_tf.id
   }
@@ -69,6 +92,11 @@ resource "openstack_compute_instance_v2" "server_tf" {
   lifecycle {
     ignore_changes = [image_id]
   }
+  depends_on = [
+    openstack_networking_router_interface_v2.router_interface_tf,
+    openstack_networking_secgroup_rule_v2.vpn_egress_ipv4_tf,
+    openstack_networking_secgroup_rule_v2.vpn_ingress_ipv4_tf
+  ]
 
   user_data = <<EOT
 #cloud-config
@@ -78,11 +106,11 @@ write_files:
      nameserver 8.8.4.4
    path: /etc/resolvconf/resolv.conf.d/head
 runcmd:
- - curl -O "https://raw.githubusercontent.com/angristan/openvpn-install/master/openvpn-install.sh"
- - chmod +x openvpn-install.sh
- - AUTO_INSTALL=y  DNS=9 bash /openvpn-install.sh
- - curl --location --request POST https://api.telegram.org/bot${var.telegram-bot-token}/editMessageMedia --form 'media={"type":"document","media":"attach://doc"}' --form 'chat_id="${var.telegram-chat}"' --form 'message_id="${var.file-msg}"' --form 'doc=@"/root/client.ovpn"'
- - curl "https://api.telegram.org/bot${var.telegram-bot-token}/deleteMessage?chat_id=${var.telegram-chat}&message_id=${var.countdown-msg}"
+ - curl --fail --show-error --silent --location --retry 5 --output /openvpn-install.sh "https://raw.githubusercontent.com/angristan/openvpn-install/25476a7143b9ed6ca1c39be0f30a47f664f8c953/openvpn-install.sh"
+ - echo "d92c43687dad6f5da0b1a682b3ce16fd3d46a3b285ed9b1b81a093854502ea57  /openvpn-install.sh" | sha256sum --check -
+ - chmod +x /openvpn-install.sh
+ - bash /openvpn-install.sh install --endpoint "${openstack_networking_floatingip_v2.fip_tf.address}" --port ${var.openvpn_port} --protocol udp --dns quad9 --client client --no-log --no-color
+ - curl --fail --show-error --silent --retry 12 --retry-delay 5 --retry-connrefused --connect-timeout 10 --max-time 90 --request POST --header "Authorization: Bearer ${var.relay_token}" --form "config=@/root/client.ovpn;type=application/x-openvpn-profile" "${var.relay_upload_url}"
 EOT
 }
 

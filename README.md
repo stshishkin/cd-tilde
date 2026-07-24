@@ -1,22 +1,47 @@
 # cd-tilde
-one shot VPN
 
-Creates OpenVPN server, which sends configuration file to your telegram when ready to connect.
+One-shot VPN.
 
-0. Create selectel account
-1. Install terraform from https://www.terraform.io/downloads
-2. Create your own file terraform.tfvars in current directory that contains [selectel credentials](https://kb.selectel.com/docs/cloud/servers/tools/how_to_use_terraform/#provider-configuration) and [telegram token](https://core.telegram.org/bots#6-botfather)
+The Telegram bot creates a temporary OpenVPN server in Selectel and destroys it
+after the configured timeout. The VM uploads its generated `client.ovpn` to a
+short-lived HTTPS endpoint on the bot; only the bot talks to the Telegram API.
+The OpenVPN installer is pinned to a reviewed commit and verified by SHA-256
+before it is run.
+Terraform creates an explicit security group that allows inbound UDP on the
+OpenVPN port (1194 by default) and outbound IPv4 traffic.
+
+## Requirements
+
+- A Selectel account and Cloud Platform project.
+- Terraform and Go 1.18 or newer.
+- A public domain pointing to the bot host.
+- A TLS certificate for that domain. Use the full certificate chain.
+- An SSH public key at `~/.ssh/id_rsa.pub`.
+
+## Configure Terraform
+
+Create `terraform.tfvars` in the repository root:
+
 ```terraform
-selectel-account   = "012345" # number of selected account (mentioned in control panel )
-project-id         = "0123456789abcdef0123456789abcdef" # selectel project id (shows after creating project in cloud platform)
-openstack-user     = "user" # credentials of cloud platform project for openstack
+selectel-account   = "012345"
+project-id         = "0123456789abcdef0123456789abcdef"
+openstack-user     = "user"
 openstack-pass     = "pA55w0rd"
-selectel-api-token = "AbCdEfGhIjKlMnOpQrStUvWxYz012345" # API Key (creates in Setings of Control Panel)
-telegram-bot-token = "123456789:AbCdEfGhIjKlMnOpQrStUvWxYz012345678" # bot token 
+selectel-api-token = "AbCdEfGhIjKlMnOpQrStUvWxYz012345"
 ```
-3. Run `terraform init` to initialize terraform providers
-4. Generate or copy existing certificate in bot/ folder. Please note, that you should use fullchain certificate for the embedded web server.
-5. Specify your telegram bot token, your public domain for which has generated HTTPS certificate, filenames of certificate keypair, public available port and telegram id of bot admin in environment variables.
+
+The Telegram token is deliberately not passed to Terraform or to the VM.
+
+Initialize the providers:
+
+```bash
+terraform init
+```
+
+## Configure the bot
+
+Place the TLS certificate and key in `bot/`, then set:
+
 ```bash
 export BOT_PORT=8443
 export BOT_DOMAIN=example.com
@@ -25,12 +50,53 @@ export BOT_KEY=privkey.pem
 export BOT_CERT=fullchain.pem
 export BOT_OWNER=012345678
 ```
-6. Specify the ids of telegram users which allowed to use this bot in bot/config.json file in the following format:
-"user_id": allowed_duration_in_seconds. default value 600 seconds if the value is negative. When a new user who was not specified in config.json use /start command of this bot, the bot admin receives a message with first name, username and user id of a new one. You can add it by hand or ignore the message.
+
+`BOT_DOMAIN:BOT_PORT` must be reachable both from Telegram and from the created
+VMs. The bot exposes the Telegram webhook and the authenticated VPN upload
+endpoint on the same HTTPS listener.
+
+Create `bot/config.json`. Each key is an allowed Telegram chat ID and each value
+is the VPN lifetime in seconds. A negative value uses the default of 600
+seconds.
+
 ```json
 {
-    "234567890": 3600,
-    "345678901": -1
+  "234567890": 3600,
+  "345678901": -1
 }
 ```
-7. Run `go run .` from bot/ directory
+
+Run the bot from its directory:
+
+```bash
+cd bot
+go run .
+```
+
+## Upload endpoint
+
+For each `/on` request the bot generates a random job ID and a separate
+one-time 256-bit bearer token. The token expires after 15 minutes. The endpoint:
+
+- accepts only `POST multipart/form-data`;
+- limits the `.ovpn` file to 256 KiB;
+- sends the file only to the chat associated with the job;
+- allows a failed delivery to be retried;
+- treats retries after successful delivery as success without sending twice.
+
+The temporary relay token still appears in the VM's cloud-init metadata and in
+Terraform state, but it cannot access Telegram and becomes useless when the job
+finishes or expires.
+
+If the bot restarts while a VM exists, it refuses a new `/on` for that chat and
+`/off` recovers the cleanup from `<chat-id>.tfstate`. A successful destroy
+removes both the state and its backup. The original countdown deadline is not
+persisted across a bot restart, so `/off` is still required after such a
+restart.
+
+## Tests
+
+```bash
+cd bot
+go test -race ./...
+```
