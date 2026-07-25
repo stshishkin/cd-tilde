@@ -105,12 +105,47 @@ write_files:
      nameserver 8.8.8.8
      nameserver 8.8.4.4
    path: /etc/resolvconf/resolv.conf.d/head
+ - content: |
+     d92c43687dad6f5da0b1a682b3ce16fd3d46a3b285ed9b1b81a093854502ea57  /openvpn-install.sh
+   path: /openvpn-install.sha256
+   permissions: '0600'
+ - content: |
+     #!/usr/bin/env bash
+     set -Eeuo pipefail
+
+     readonly endpoint="$1"
+     readonly port="$2"
+     readonly relay_url="$3"
+     readonly relay_token="$4"
+
+     curl --fail --show-error --silent --location --retry 5 \
+       --output /openvpn-install.sh \
+       "https://raw.githubusercontent.com/angristan/openvpn-install/25476a7143b9ed6ca1c39be0f30a47f664f8c953/openvpn-install.sh"
+     sha256sum --check /openvpn-install.sha256
+     chmod +x /openvpn-install.sh
+
+     bash /openvpn-install.sh --no-log --no-color install \
+       --endpoint "$endpoint" \
+       --port "$port" \
+       --protocol udp \
+       --dns quad9 \
+       --client client
+
+     test -s /root/client.ovpn
+     curl --fail --show-error --silent \
+       --retry 12 \
+       --retry-delay 5 \
+       --retry-connrefused \
+       --connect-timeout 10 \
+       --max-time 90 \
+       --request POST \
+       --header "Authorization: Bearer $relay_token" \
+       --form "config=@/root/client.ovpn;type=application/x-openvpn-profile" \
+       "$relay_url"
+   path: /usr/local/sbin/provision-openvpn
+   permissions: '0700'
 runcmd:
- - curl --fail --show-error --silent --location --retry 5 --output /openvpn-install.sh "https://raw.githubusercontent.com/angristan/openvpn-install/25476a7143b9ed6ca1c39be0f30a47f664f8c953/openvpn-install.sh"
- - echo "d92c43687dad6f5da0b1a682b3ce16fd3d46a3b285ed9b1b81a093854502ea57  /openvpn-install.sh" | sha256sum --check -
- - chmod +x /openvpn-install.sh
- - bash /openvpn-install.sh install --endpoint "${openstack_networking_floatingip_v2.fip_tf.address}" --port ${var.openvpn_port} --protocol udp --dns quad9 --client client --no-log --no-color
- - curl --fail --show-error --silent --retry 12 --retry-delay 5 --retry-connrefused --connect-timeout 10 --max-time 90 --request POST --header "Authorization: Bearer ${var.relay_token}" --form "config=@/root/client.ovpn;type=application/x-openvpn-profile" "${var.relay_upload_url}"
+ - [bash, /usr/local/sbin/provision-openvpn, "${openstack_networking_floatingip_v2.fip_tf.address}", "${var.openvpn_port}", "${var.relay_upload_url}", "${var.relay_token}"]
 EOT
 }
 
