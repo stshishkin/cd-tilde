@@ -3,12 +3,13 @@
 One-shot VPN.
 
 The Telegram bot creates a temporary OpenVPN server in Selectel and destroys it
-after the configured timeout. The VM uploads its generated `client.ovpn` to a
-short-lived HTTPS endpoint on the bot; only the bot talks to the Telegram API.
-The OpenVPN installer is pinned to a reviewed commit and verified by SHA-256
-before it is run.
+after the configured timeout. After Terraform finishes, the bot retrieves the
+generated `client.ovpn` from the VM over SSH and sends it to Telegram. The VM
+never connects to the bot or to the Telegram API. The OpenVPN installer is
+pinned to a reviewed commit and verified by SHA-256 before it is run.
 Terraform creates an explicit security group that allows inbound UDP on the
-OpenVPN port (1194 by default) and outbound IPv4 traffic.
+OpenVPN port (1194 by default), inbound SSH only from the bot host, and outbound
+IPv4 traffic.
 
 ## Requirements
 
@@ -17,6 +18,8 @@ OpenVPN port (1194 by default) and outbound IPv4 traffic.
 - A public domain pointing to the bot host.
 - A TLS certificate for that domain. Use the full certificate chain.
 - An SSH public key at `~/.ssh/id_rsa.pub`.
+- The matching private key and an OpenSSH client on the bot host.
+- A stable public IPv4 address for the bot host.
 
 ## Configure Terraform
 
@@ -28,9 +31,15 @@ project-id         = "0123456789abcdef0123456789abcdef"
 openstack-user     = "user"
 openstack-pass     = "pA55w0rd"
 selectel-api-token = "AbCdEfGhIjKlMnOpQrStUvWxYz012345"
+bot_ssh_cidr       = "203.0.113.10/32"
+ssh_public_key_path = "~/.ssh/id_rsa.pub"
 ```
 
-The Telegram token is deliberately not passed to Terraform or to the VM.
+`bot_ssh_cidr` must contain the public IPv4 address used by the bot host for
+outbound SSH connections. Only that single `/32` is allowed to connect to port
+22 on temporary VPN servers. `ssh_public_key_path` must match the private key
+selected by `BOT_SSH_KEY`. The Telegram token and SSH private key are not passed
+to Terraform or to the VM.
 
 Initialize the providers:
 
@@ -49,11 +58,11 @@ export BOT_APITOKEN=123456789:AbCdEfGhIjKlMnOpQrStUvWxYz012345678
 export BOT_KEY=privkey.pem
 export BOT_CERT=fullchain.pem
 export BOT_OWNER=012345678
+export BOT_SSH_KEY="$HOME/.ssh/id_rsa"
 ```
 
-`BOT_DOMAIN:BOT_PORT` must be reachable both from Telegram and from the created
-VMs. The bot exposes the Telegram webhook and the authenticated VPN upload
-endpoint on the same HTTPS listener.
+`BOT_DOMAIN:BOT_PORT` only needs to be reachable from Telegram. `BOT_SSH_KEY`
+is optional and defaults to `~/.ssh/id_rsa`.
 
 Create `bot/config.json`. Each key is an allowed Telegram chat ID and each value
 is the VPN lifetime in seconds. A negative value uses the default of 600
@@ -73,26 +82,25 @@ cd bot
 go run .
 ```
 
-## Upload endpoint
+## SSH pull
 
-For each `/on` request the bot generates a random job ID and a separate
-one-time 256-bit bearer token. The token expires after 15 minutes. The endpoint:
+Cloud-init creates a locked `vpn-export` user authorized with
+`~/.ssh/id_rsa.pub`. After OpenVPN installation, it copies `client.ovpn` to that
+user with mode `0600`. The authorized key is restricted to a forced `cat`
+command with port, agent, X11, and PTY forwarding disabled. Once
+`terraform apply` has associated the floating IP, the bot polls the file over
+SSH and limits the retrieved data to 256 KiB.
 
-- accepts only `POST multipart/form-data`;
-- limits the `.ovpn` file to 256 KiB;
-- sends the file only to the chat associated with the job;
-- allows a failed delivery to be retried;
-- treats retries after successful delivery as success without sending twice.
-
-The temporary relay token still appears in the VM's cloud-init metadata and in
-Terraform state, but it cannot access Telegram and becomes useless when the job
-finishes or expires.
+Each chat uses a separate generated `known_hosts` file. OpenSSH accepts the host
+key on the first successful connection and requires the same key for subsequent
+attempts. The file is removed together with the Terraform state after the VM is
+destroyed.
 
 If the bot restarts while a VM exists, it refuses a new `/on` for that chat and
 `/off` recovers the cleanup from `<chat-id>.tfstate`. A successful destroy
-removes both the state and its backup. The original countdown deadline is not
-persisted across a bot restart, so `/off` is still required after such a
-restart.
+removes the state, its backup, and the generated SSH `known_hosts` file. The
+original countdown deadline is not persisted across a bot restart, so `/off` is
+still required after such a restart.
 
 ## Tests
 

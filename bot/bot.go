@@ -36,11 +36,8 @@ const (
 	defaultVPNDuration = 10 * time.Minute
 	provisionTimeout   = 20 * time.Minute
 	destroyTimeout     = 15 * time.Minute
-	uploadJobTTL       = 15 * time.Minute
-	uploadGracePeriod  = 45 * time.Second
 	progressInterval   = 5 * time.Second
 	countdownInterval  = 10 * time.Second
-	uploadPathPrefix   = "/internal/v1/vpn-ready/"
 )
 
 var clocks = [...]string{"🕛", "🕐", "🕑", "🕒", "🕓", "🕔", "🕕", "🕖", "🕗", "🕘", "🕙", "🕚"}
@@ -61,25 +58,21 @@ const (
 type vpnSession struct {
 	phase              sessionPhase
 	duration           time.Duration
-	jobID              string
 	progressMessageID  int
 	fileMessageID      int
 	countdownMessageID int
-	applyDone          bool
-	uploadDone         bool
 	provisionCancel    context.CancelFunc
 	provisionDone      chan struct{}
 	countdownCancel    context.CancelFunc
-	readyTimer         *time.Timer
 }
 
 type application struct {
-	bot          telegramSender
-	ownerID      int64
-	relayBaseURL string
-	terraformDir string
-	uploads      *uploadRegistry
-	terraform    terraformRunner
+	bot           telegramSender
+	ownerID       int64
+	terraformDir  string
+	sshPrivateKey string
+	pullConfig    configPuller
+	terraform     terraformRunner
 
 	mu       sync.Mutex
 	sessions map[int64]*vpnSession
@@ -90,19 +83,20 @@ type terraformRunner func(
 	int64,
 	int,
 	[]string,
-	[]string,
 ) (int, error)
 
-func newApplication(bot telegramSender, ownerID int64, relayBaseURL, terraformDir string) *application {
+type configPuller func(context.Context, int64) ([]byte, error)
+
+func newApplication(bot telegramSender, ownerID int64, terraformDir, sshPrivateKey string) *application {
 	app := &application{
-		bot:          bot,
-		ownerID:      ownerID,
-		relayBaseURL: strings.TrimRight(relayBaseURL, "/"),
-		terraformDir: terraformDir,
-		uploads:      newUploadRegistry(),
-		sessions:     make(map[int64]*vpnSession),
+		bot:           bot,
+		ownerID:       ownerID,
+		terraformDir:  terraformDir,
+		sshPrivateKey: sshPrivateKey,
+		sessions:      make(map[int64]*vpnSession),
 	}
 	app.terraform = app.runTerraform
+	app.pullConfig = app.pullVPNConfig
 	return app
 }
 
@@ -121,23 +115,15 @@ func loadConfig(path string) (map[string]int, error) {
 	return config, nil
 }
 
-func (a *application) uploadHandler() http.Handler {
-	return &uploadHandler{
-		registry: a.uploads,
-		deliver:  a.deliverConfig,
-		onReady:  a.markUploadDone,
-	}
-}
-
-func (a *application) deliverConfig(job uploadJob, contents []byte) error {
+func (a *application) deliverConfig(chatID int64, messageID int, contents []byte) error {
 	media := tgbotapi.NewInputMediaDocument(tgbotapi.FileBytes{
 		Name:  "client.ovpn",
 		Bytes: contents,
 	})
 	edit := tgbotapi.EditMessageMediaConfig{
 		BaseEdit: tgbotapi.BaseEdit{
-			ChatID:    job.ChatID,
-			MessageID: job.FileMessageID,
+			ChatID:    chatID,
+			MessageID: messageID,
 		},
 		Media: media,
 	}
@@ -278,18 +264,6 @@ func (a *application) provision(ctx context.Context, done chan struct{}, chatID 
 		return
 	}
 
-	job, token, err := a.uploads.create(chatID, cat.MessageID, uploadJobTTL)
-	if err != nil {
-		log.Printf("create upload job for chat %d: %v", chatID, err)
-		a.failProvisioning(chatID, "Could not create a secure upload token.")
-		return
-	}
-	relayURL := a.relayBaseURL + uploadPathPrefix + job.ID
-	if !a.setProvisionJob(chatID, job.ID) {
-		a.uploads.delete(job.ID)
-		return
-	}
-
 	args := []string{
 		"apply",
 		"-var=telegram-chat=" + strconv.FormatInt(chatID, 10),
@@ -297,11 +271,7 @@ func (a *application) provision(ctx context.Context, done chan struct{}, chatID 
 		"-auto-approve",
 		"-state=" + strconv.FormatInt(chatID, 10) + ".tfstate",
 	}
-	env := []string{
-		"TF_VAR_relay_upload_url=" + relayURL,
-		"TF_VAR_relay_token=" + token,
-	}
-	_, err = a.terraform(ctx, chatID, progress.MessageID, args, env)
+	_, err = a.terraform(ctx, chatID, progress.MessageID, args)
 	if err != nil {
 		if errors.Is(err, context.Canceled) && a.isDestroying(chatID) {
 			return
@@ -311,9 +281,21 @@ func (a *application) provision(ctx context.Context, done chan struct{}, chatID 
 		return
 	}
 
-	if a.markApplyDone(chatID, job.ID) {
-		a.activate(chatID, job.ID)
+	config, err := a.pullConfig(ctx, chatID)
+	if err != nil {
+		if errors.Is(err, context.Canceled) && a.isDestroying(chatID) {
+			return
+		}
+		log.Printf("pull VPN configuration for chat %d: %v", chatID, err)
+		a.failProvisioning(chatID, "Could not retrieve the VPN configuration; cleaning up.")
+		return
 	}
+	if err := a.deliverConfig(chatID, cat.MessageID, config); err != nil {
+		log.Printf("send VPN configuration to chat %d: %v", chatID, err)
+		a.failProvisioning(chatID, "Could not send the VPN configuration; cleaning up.")
+		return
+	}
+	a.activate(chatID)
 }
 
 func (a *application) setProvisionMessages(chatID int64, progressID, fileID int) bool {
@@ -328,29 +310,12 @@ func (a *application) setProvisionMessages(chatID int64, progressID, fileID int)
 	return true
 }
 
-func (a *application) setProvisionJob(chatID int64, jobID string) bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	session, ok := a.sessions[chatID]
-	if !ok || session.phase != phaseProvisioning {
-		return false
-	}
-	session.jobID = jobID
-	session.readyTimer = time.AfterFunc(uploadJobTTL+uploadGracePeriod, func() {
-		a.uploadTimedOut(chatID, jobID)
-	})
-	return true
-}
-
 func (a *application) resetProvisioning(chatID int64) {
 	a.mu.Lock()
 	session, ok := a.sessions[chatID]
 	if ok && session.phase == phaseProvisioning {
 		if session.provisionCancel != nil {
 			session.provisionCancel()
-		}
-		if session.readyTimer != nil {
-			session.readyTimer.Stop()
 		}
 		delete(a.sessions, chatID)
 	}
@@ -362,52 +327,12 @@ func (a *application) failProvisioning(chatID int64, userMessage string) {
 	a.requestDestroy(chatID)
 }
 
-func (a *application) uploadTimedOut(chatID int64, jobID string) {
-	a.mu.Lock()
-	session, ok := a.sessions[chatID]
-	timedOut := ok && session.phase == phaseProvisioning && session.jobID == jobID && !session.uploadDone
-	a.mu.Unlock()
-	if !timedOut {
-		return
-	}
-	a.sendText(chatID, "The VPN server did not upload its configuration in time; cleaning it up.")
-	a.requestDestroy(chatID)
-}
-
-func (a *application) markUploadDone(job uploadJob) {
-	a.mu.Lock()
-	session, ok := a.sessions[job.ChatID]
-	if !ok || session.phase != phaseProvisioning || session.jobID != job.ID {
-		a.mu.Unlock()
-		return
-	}
-	session.uploadDone = true
-	activate := session.applyDone
-	a.mu.Unlock()
-	if activate {
-		a.activate(job.ChatID, job.ID)
-	}
-}
-
-func (a *application) markApplyDone(chatID int64, jobID string) bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	session, ok := a.sessions[chatID]
-	if !ok || session.phase != phaseProvisioning || session.jobID != jobID {
-		return false
-	}
-	session.applyDone = true
-	session.provisionCancel = nil
-	return session.uploadDone
-}
-
-func (a *application) activate(chatID int64, jobID string) {
+func (a *application) activate(chatID int64) {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	a.mu.Lock()
 	session, ok := a.sessions[chatID]
-	if !ok || session.phase != phaseProvisioning || session.jobID != jobID ||
-		!session.applyDone || !session.uploadDone {
+	if !ok || session.phase != phaseProvisioning {
 		a.mu.Unlock()
 		cancel()
 		return
@@ -415,10 +340,6 @@ func (a *application) activate(chatID int64, jobID string) {
 	session.phase = phaseActive
 	session.provisionCancel = nil
 	session.countdownCancel = cancel
-	if session.readyTimer != nil {
-		session.readyTimer.Stop()
-		session.readyTimer = nil
-	}
 	progressID := session.progressMessageID
 	session.progressMessageID = 0
 	duration := session.duration
@@ -524,17 +445,9 @@ func (a *application) requestDestroy(chatID int64) bool {
 		session.countdownCancel()
 		session.countdownCancel = nil
 	}
-	if session.readyTimer != nil {
-		session.readyTimer.Stop()
-		session.readyTimer = nil
-	}
 	wait := session.provisionDone
-	jobID := session.jobID
 	a.mu.Unlock()
 
-	if jobID != "" {
-		a.uploads.delete(jobID)
-	}
 	go a.destroy(chatID, wait)
 	return true
 }
@@ -575,7 +488,7 @@ func (a *application) destroy(chatID int64, provisionDone <-chan struct{}) {
 	}
 	destroyContext, cancel := context.WithTimeout(context.Background(), destroyTimeout)
 	defer cancel()
-	_, err := a.terraform(destroyContext, chatID, progressMessageID, args, nil)
+	_, err := a.terraform(destroyContext, chatID, progressMessageID, args)
 
 	a.deleteMessage(chatID, progress.MessageID)
 	a.deleteMessage(chatID, cat.MessageID)
@@ -601,9 +514,13 @@ func (a *application) statePath(chatID int64) string {
 }
 
 func (a *application) removeStateFiles(chatID int64) {
-	for _, path := range []string{a.statePath(chatID), a.statePath(chatID) + ".backup"} {
+	for _, path := range []string{
+		a.statePath(chatID),
+		a.statePath(chatID) + ".backup",
+		a.knownHostsPath(chatID),
+	} {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			log.Printf("remove Terraform state %s: %v", path, err)
+			log.Printf("remove generated file %s: %v", path, err)
 		}
 	}
 }
@@ -638,11 +555,9 @@ func (a *application) runTerraform(
 	chatID int64,
 	messageID int,
 	args []string,
-	extraEnv []string,
 ) (int, error) {
 	command := exec.CommandContext(ctx, "terraform", args...)
 	command.Dir = a.terraformDir
-	command.Env = environmentWithOverrides(os.Environ(), extraEnv)
 	command.Stdout = os.Stdout
 	command.Stderr = os.Stderr
 	if err := command.Start(); err != nil {
@@ -678,28 +593,6 @@ func (a *application) runTerraform(
 	}
 }
 
-func environmentWithOverrides(environment, overrides []string) []string {
-	if len(overrides) == 0 {
-		return environment
-	}
-	overrideKeys := make(map[string]struct{}, len(overrides))
-	for _, entry := range overrides {
-		key, _, ok := strings.Cut(entry, "=")
-		if ok {
-			overrideKeys[key] = struct{}{}
-		}
-	}
-	result := make([]string, 0, len(environment)+len(overrides))
-	for _, entry := range environment {
-		key, _, ok := strings.Cut(entry, "=")
-		if _, overridden := overrideKeys[key]; ok && overridden {
-			continue
-		}
-		result = append(result, entry)
-	}
-	return append(result, overrides...)
-}
-
 func formatDuration(duration time.Duration) string {
 	if duration < 0 {
 		duration = 0
@@ -715,23 +608,25 @@ func formatDuration(duration time.Duration) string {
 }
 
 type runtimeConfig struct {
-	token      string
-	domain     string
-	port       string
-	cert       string
-	key        string
-	ownerID    int64
-	publicURL  string
-	listenAddr string
+	token         string
+	domain        string
+	port          string
+	cert          string
+	key           string
+	sshPrivateKey string
+	ownerID       int64
+	publicURL     string
+	listenAddr    string
 }
 
 func loadRuntimeConfig() (runtimeConfig, error) {
 	config := runtimeConfig{
-		token:  os.Getenv("BOT_APITOKEN"),
-		domain: os.Getenv("BOT_DOMAIN"),
-		port:   os.Getenv("BOT_PORT"),
-		cert:   os.Getenv("BOT_CERT"),
-		key:    os.Getenv("BOT_KEY"),
+		token:         os.Getenv("BOT_APITOKEN"),
+		domain:        os.Getenv("BOT_DOMAIN"),
+		port:          os.Getenv("BOT_PORT"),
+		cert:          os.Getenv("BOT_CERT"),
+		key:           os.Getenv("BOT_KEY"),
+		sshPrivateKey: os.Getenv("BOT_SSH_KEY"),
 	}
 	owner := os.Getenv("BOT_OWNER")
 	if config.token == "" || config.domain == "" || config.cert == "" || config.key == "" || owner == "" {
@@ -739,6 +634,13 @@ func loadRuntimeConfig() (runtimeConfig, error) {
 	}
 	if config.port == "" {
 		config.port = "8443"
+	}
+	if config.sshPrivateKey == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return runtimeConfig{}, fmt.Errorf("resolve home directory for BOT_SSH_KEY: %w", err)
+		}
+		config.sshPrivateKey = filepath.Join(home, ".ssh", "id_rsa")
 	}
 	portNumber, err := strconv.Atoi(config.port)
 	if err != nil || portNumber < 1 || portNumber > 65535 {
@@ -748,10 +650,17 @@ func loadRuntimeConfig() (runtimeConfig, error) {
 	if err != nil {
 		return runtimeConfig{}, fmt.Errorf("invalid BOT_OWNER: %w", err)
 	}
-	for name, path := range map[string]string{"BOT_CERT": config.cert, "BOT_KEY": config.key} {
+	for name, path := range map[string]string{
+		"BOT_CERT":    config.cert,
+		"BOT_KEY":     config.key,
+		"BOT_SSH_KEY": config.sshPrivateKey,
+	} {
 		if _, err := os.Stat(path); err != nil {
 			return runtimeConfig{}, fmt.Errorf("%s: %w", name, err)
 		}
+	}
+	if _, err := exec.LookPath("ssh"); err != nil {
+		return runtimeConfig{}, fmt.Errorf("find OpenSSH client: %w", err)
 	}
 	if _, err := os.Stat("config.json"); err != nil {
 		return runtimeConfig{}, fmt.Errorf("config.json: %w", err)
@@ -794,9 +703,8 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("resolve Terraform directory: %w", err)
 	}
-	app := newApplication(bot, config.ownerID, config.publicURL, terraformDir)
+	app := newApplication(bot, config.ownerID, terraformDir, config.sshPrivateKey)
 	updates := bot.ListenForWebhook(webhookPath)
-	http.Handle(uploadPathPrefix, app.uploadHandler())
 
 	server := &http.Server{
 		Addr:              config.listenAddr,

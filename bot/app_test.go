@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -28,27 +27,31 @@ func (f *fakeTelegram) Send(request tgbotapi.Chattable) (tgbotapi.Message, error
 	return tgbotapi.Message{MessageID: f.nextID}, nil
 }
 
-func TestVPNLifecycleFromApplyThroughUploadAndDestroy(t *testing.T) {
+func TestVPNLifecycleFromApplyThroughSSHPullAndDestroy(t *testing.T) {
 	telegram := &fakeTelegram{}
-	app := newApplication(telegram, 1, "https://bot.example:8443", t.TempDir())
-	applyCall := make(chan []string, 1)
+	app := newApplication(telegram, 1, t.TempDir(), "/tmp/test-key")
+	applyCall := make(chan struct{}, 1)
+	pullCall := make(chan int64, 1)
 	destroyCall := make(chan struct{}, 1)
 	app.terraform = func(
 		ctx context.Context,
 		chatID int64,
 		messageID int,
 		args []string,
-		environment []string,
 	) (int, error) {
 		switch args[0] {
 		case "apply":
-			applyCall <- append([]string(nil), environment...)
+			applyCall <- struct{}{}
 		case "destroy":
 			destroyCall <- struct{}{}
 		default:
 			t.Errorf("unexpected Terraform command: %#v", args)
 		}
 		return 1, nil
+	}
+	app.pullConfig = func(ctx context.Context, chatID int64) ([]byte, error) {
+		pullCall <- chatID
+		return []byte("client\nremote 192.0.2.1 1194\n"), nil
 	}
 
 	const chatID = int64(123)
@@ -59,22 +62,18 @@ func TestVPNLifecycleFromApplyThroughUploadAndDestroy(t *testing.T) {
 		t.Fatal("duplicate provisioning request was accepted")
 	}
 
-	var terraformEnvironment []string
 	select {
-	case terraformEnvironment = <-applyCall:
+	case <-applyCall:
 	case <-time.After(time.Second):
 		t.Fatal("Terraform apply was not called")
 	}
-	relayURL := environmentValue(t, terraformEnvironment, "TF_VAR_relay_upload_url")
-	token := environmentValue(t, terraformEnvironment, "TF_VAR_relay_token")
-	jobID := strings.TrimPrefix(relayURL, "https://bot.example:8443"+uploadPathPrefix)
-	if jobID == relayURL || jobID == "" {
-		t.Fatalf("invalid relay URL %q", relayURL)
-	}
-
-	response := performUpload(t, app.uploadHandler(), jobID, token, []byte("client\nremote 192.0.2.1 1194\n"))
-	if response.Code != 204 {
-		t.Fatalf("upload status = %d, body = %q", response.Code, response.Body.String())
+	select {
+	case gotChatID := <-pullCall:
+		if gotChatID != chatID {
+			t.Fatalf("pull chat ID = %d, want %d", gotChatID, chatID)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("SSH pull was not called")
 	}
 	waitForSessionPhase(t, app, chatID, phaseActive)
 
@@ -87,18 +86,11 @@ func TestVPNLifecycleFromApplyThroughUploadAndDestroy(t *testing.T) {
 		t.Fatal("Terraform destroy was not called")
 	}
 	waitForNoSession(t, app, chatID)
-
-	app.uploads.mu.Lock()
-	_, uploadRetained := app.uploads.jobs[jobID]
-	app.uploads.mu.Unlock()
-	if uploadRetained {
-		t.Fatal("upload job was retained after destroy")
-	}
 }
 
 func TestDestroyWaitsForCanceledApply(t *testing.T) {
 	telegram := &fakeTelegram{}
-	app := newApplication(telegram, 1, "https://bot.example:8443", t.TempDir())
+	app := newApplication(telegram, 1, t.TempDir(), "/tmp/test-key")
 	applyStarted := make(chan struct{})
 	applyExited := make(chan struct{})
 	destroyCalled := make(chan error, 1)
@@ -107,7 +99,6 @@ func TestDestroyWaitsForCanceledApply(t *testing.T) {
 		chatID int64,
 		messageID int,
 		args []string,
-		environment []string,
 	) (int, error) {
 		if args[0] == "apply" {
 			close(applyStarted)
@@ -147,26 +138,57 @@ func TestDestroyWaitsForCanceledApply(t *testing.T) {
 	waitForNoSession(t, app, chatID)
 }
 
-func TestDestroyRecoversSessionFromTerraformState(t *testing.T) {
-	terraformDir := t.TempDir()
-	const chatID = int64(789)
-	statePath := filepath.Join(terraformDir, "789.tfstate")
-	backupPath := statePath + ".backup"
-	for _, path := range []string{statePath, backupPath} {
-		if err := os.WriteFile(path, []byte(`{"resources":[]}`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-
+func TestSSHPullFailureTriggersCleanup(t *testing.T) {
 	telegram := &fakeTelegram{}
-	app := newApplication(telegram, 1, "https://bot.example:8443", terraformDir)
+	app := newApplication(telegram, 1, t.TempDir(), "/tmp/test-key")
 	destroyCalled := make(chan struct{}, 1)
 	app.terraform = func(
 		ctx context.Context,
 		chatID int64,
 		messageID int,
 		args []string,
-		environment []string,
+	) (int, error) {
+		if args[0] == "destroy" {
+			destroyCalled <- struct{}{}
+		}
+		return 1, nil
+	}
+	app.pullConfig = func(context.Context, int64) ([]byte, error) {
+		return nil, errors.New("SSH unavailable")
+	}
+
+	const chatID = int64(654)
+	if !app.beginProvisioning(chatID, time.Hour) {
+		t.Fatal("provisioning request was rejected")
+	}
+	select {
+	case <-destroyCalled:
+	case <-time.After(time.Second):
+		t.Fatal("Terraform destroy was not called after SSH pull failure")
+	}
+	waitForNoSession(t, app, chatID)
+}
+
+func TestDestroyRecoversSessionFromTerraformState(t *testing.T) {
+	terraformDir := t.TempDir()
+	const chatID = int64(789)
+	statePath := filepath.Join(terraformDir, "789.tfstate")
+	backupPath := statePath + ".backup"
+	knownHostsPath := filepath.Join(terraformDir, ".789.known_hosts")
+	for _, path := range []string{statePath, backupPath, knownHostsPath} {
+		if err := os.WriteFile(path, []byte(`{"resources":[]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	telegram := &fakeTelegram{}
+	app := newApplication(telegram, 1, terraformDir, "/tmp/test-key")
+	destroyCalled := make(chan struct{}, 1)
+	app.terraform = func(
+		ctx context.Context,
+		chatID int64,
+		messageID int,
+		args []string,
 	) (int, error) {
 		if args[0] != "destroy" {
 			t.Errorf("unexpected Terraform command: %#v", args)
@@ -184,9 +206,9 @@ func TestDestroyRecoversSessionFromTerraformState(t *testing.T) {
 		t.Fatal("Terraform destroy was not called")
 	}
 	waitForNoSession(t, app, chatID)
-	for _, path := range []string{statePath, backupPath} {
+	for _, path := range []string{statePath, backupPath, knownHostsPath} {
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("state file %s was not removed: %v", path, err)
+			t.Fatalf("generated file %s was not removed: %v", path, err)
 		}
 	}
 }
@@ -202,22 +224,16 @@ func TestProvisioningRejectsOrphanedTerraformState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	app := newApplication(&fakeTelegram{}, 1, "https://bot.example:8443", terraformDir)
+	app := newApplication(&fakeTelegram{}, 1, terraformDir, "/tmp/test-key")
 	if app.beginProvisioning(chatID, time.Hour) {
 		t.Fatal("provisioning was accepted despite an orphaned Terraform state")
 	}
 }
 
-func environmentValue(t *testing.T, environment []string, key string) string {
-	t.Helper()
-	prefix := key + "="
-	for _, entry := range environment {
-		if strings.HasPrefix(entry, prefix) {
-			return strings.TrimPrefix(entry, prefix)
-		}
+func TestLoadConfigReturnsOpenError(t *testing.T) {
+	if _, err := loadConfig("does-not-exist.json"); err == nil {
+		t.Fatal("loadConfig returned nil error for a missing file")
 	}
-	t.Fatalf("%s is missing from environment: %#v", key, environment)
-	return ""
 }
 
 func waitForSessionPhase(t *testing.T, app *application, chatID int64, phase sessionPhase) {

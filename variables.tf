@@ -24,6 +24,25 @@ variable "openvpn_port" {
   }
 }
 
+variable "bot_ssh_cidr" {
+  type        = string
+  description = "Public IPv4 address of the bot host in CIDR notation; must be a single /32."
+
+  validation {
+    condition = (
+      can(cidrnetmask(var.bot_ssh_cidr)) &&
+      can(regex("/32$", var.bot_ssh_cidr))
+    )
+    error_message = "bot_ssh_cidr must be a valid IPv4 /32, for example 203.0.113.10/32."
+  }
+}
+
+variable "ssh_public_key_path" {
+  type        = string
+  description = "Public key installed on temporary VPN servers."
+  default     = "~/.ssh/id_rsa.pub"
+}
+
 variable "selectel-account" {}
 
 variable "project-id" {}
@@ -39,14 +58,3 @@ variable "selectel-api-token" {
 }
 
 variable "telegram-chat" {}
-
-variable "relay_upload_url" {
-  type    = string
-  default = ""
-}
-
-variable "relay_token" {
-  type      = string
-  default   = ""
-  sensitive = true
-}

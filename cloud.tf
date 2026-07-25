@@ -1,7 +1,7 @@
 resource "openstack_compute_keypair_v2" "key_tf" {
   name       = "key_tf-${var.telegram-chat}"
   region     = var.region
-  public_key = file(pathexpand("~/.ssh/id_rsa.pub"))
+  public_key = file(pathexpand(var.ssh_public_key_path))
 }
 
 resource "openstack_networking_router_v2" "router_tf" {
@@ -43,6 +43,16 @@ resource "openstack_networking_secgroup_rule_v2" "vpn_ingress_ipv4_tf" {
   port_range_min    = var.openvpn_port
   port_range_max    = var.openvpn_port
   remote_ip_prefix  = "0.0.0.0/0"
+  security_group_id = openstack_networking_secgroup_v2.vpn_tf.id
+}
+
+resource "openstack_networking_secgroup_rule_v2" "ssh_ingress_ipv4_tf" {
+  direction         = "ingress"
+  ethertype         = "IPv4"
+  protocol          = "tcp"
+  port_range_min    = 22
+  port_range_max    = 22
+  remote_ip_prefix  = var.bot_ssh_cidr
   security_group_id = openstack_networking_secgroup_v2.vpn_tf.id
 }
 
@@ -95,11 +105,21 @@ resource "openstack_compute_instance_v2" "server_tf" {
   depends_on = [
     openstack_networking_router_interface_v2.router_interface_tf,
     openstack_networking_secgroup_rule_v2.vpn_egress_ipv4_tf,
-    openstack_networking_secgroup_rule_v2.vpn_ingress_ipv4_tf
+    openstack_networking_secgroup_rule_v2.vpn_ingress_ipv4_tf,
+    openstack_networking_secgroup_rule_v2.ssh_ingress_ipv4_tf
   ]
 
   user_data = <<EOT
 #cloud-config
+users:
+ - default
+ - name: vpn-export
+   gecos: VPN configuration export
+   lock_passwd: true
+   shell: /bin/bash
+   ssh_authorized_keys:
+    - ${jsonencode(format("restrict,command=\"cat /home/vpn-export/client.ovpn\" %s", trimspace(file(pathexpand(var.ssh_public_key_path)))))}
+ssh_pwauth: false
 write_files:
  - content: |
      nameserver 8.8.8.8
@@ -115,8 +135,6 @@ write_files:
 
      readonly endpoint="$1"
      readonly port="$2"
-     readonly relay_url="$3"
-     readonly relay_token="$4"
 
      curl --fail --show-error --silent --location --retry 5 \
        --output /openvpn-install.sh \
@@ -132,20 +150,12 @@ write_files:
        --client client
 
      test -s /root/client.ovpn
-     curl --fail --show-error --silent \
-       --retry 12 \
-       --retry-delay 5 \
-       --retry-connrefused \
-       --connect-timeout 10 \
-       --max-time 90 \
-       --request POST \
-       --header "Authorization: Bearer $relay_token" \
-       --form "config=@/root/client.ovpn;type=application/x-openvpn-profile" \
-       "$relay_url"
+     install -o vpn-export -g vpn-export -m 0600 \
+       /root/client.ovpn /home/vpn-export/client.ovpn
    path: /usr/local/sbin/provision-openvpn
    permissions: '0700'
 runcmd:
- - [bash, /usr/local/sbin/provision-openvpn, "${openstack_networking_floatingip_v2.fip_tf.address}", "${var.openvpn_port}", "${var.relay_upload_url}", "${var.relay_token}"]
+ - [bash, /usr/local/sbin/provision-openvpn, "${openstack_networking_floatingip_v2.fip_tf.address}", "${var.openvpn_port}"]
 EOT
 }
 
