@@ -75,6 +75,7 @@ type application struct {
 	pullConfig    configPuller
 	terraform     terraformRunner
 	editSlots     chan struct{}
+	progressEvery time.Duration
 
 	mu       sync.Mutex
 	sessions map[int64]*vpnSession
@@ -97,6 +98,7 @@ func newApplication(bot telegramSender, ownerID int64, terraformDir, sshPrivateK
 		sshPrivateKey: sshPrivateKey,
 		sessions:      make(map[int64]*vpnSession),
 		editSlots:     make(chan struct{}, maxConcurrentEdits),
+		progressEvery: progressInterval,
 	}
 	app.terraform = app.runTerraform
 	app.pullConfig = app.pullVPNConfig
@@ -248,7 +250,7 @@ func (a *application) beginProvisioning(chatID int64, duration time.Duration) bo
 func (a *application) provision(ctx context.Context, done chan struct{}, chatID int64, duration time.Duration) {
 	defer close(done)
 
-	progress, err := a.bot.Send(tgbotapi.NewMessage(chatID, "Please wait while kitty is rolling. 🕛 1 roll"))
+	progress, err := a.bot.Send(tgbotapi.NewMessage(chatID, operationProgressText("rolling", 1)))
 	if err != nil {
 		log.Printf("send provisioning message to chat %d: %v", chatID, err)
 		a.resetProvisioning(chatID)
@@ -268,7 +270,13 @@ func (a *application) provision(ctx context.Context, done chan struct{}, chatID 
 	}
 	progressContext, stopProgress := context.WithCancel(ctx)
 	defer stopProgress()
-	go a.updateProvisionProgress(progressContext, chatID, progress.MessageID)
+	go a.updateOperationProgress(
+		progressContext,
+		chatID,
+		progress.MessageID,
+		"rolling",
+		"provisioning progress",
+	)
 
 	args := []string{
 		"apply",
@@ -476,7 +484,7 @@ func (a *application) destroy(chatID int64, provisionDone <-chan struct{}) {
 	a.deleteMessage(chatID, fileID)
 	a.deleteMessage(chatID, countdownID)
 
-	progress, progressErr := a.bot.Send(tgbotapi.NewMessage(chatID, "Please wait while kitty is unrolling. 🕛"))
+	progress, progressErr := a.bot.Send(tgbotapi.NewMessage(chatID, operationProgressText("unrolling", 1)))
 	if progressErr != nil {
 		log.Printf("send destroy message to chat %d: %v", chatID, progressErr)
 	}
@@ -495,7 +503,16 @@ func (a *application) destroy(chatID int64, provisionDone <-chan struct{}) {
 	}
 	destroyContext, cancel := context.WithTimeout(context.Background(), destroyTimeout)
 	defer cancel()
+	progressContext, stopProgress := context.WithCancel(destroyContext)
+	go a.updateOperationProgress(
+		progressContext,
+		chatID,
+		progressMessageID,
+		"unrolling",
+		"destruction progress",
+	)
 	_, err := a.terraform(destroyContext, chatID, progressMessageID, args)
+	stopProgress()
 
 	a.deleteMessage(chatID, progress.MessageID)
 	a.deleteMessage(chatID, cat.MessageID)

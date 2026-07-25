@@ -152,10 +152,20 @@ func (e *messageEditor) send(text string) (string, error) {
 	return text, err
 }
 
-func (a *application) updateProvisionProgress(ctx context.Context, chatID int64, messageID int) {
-	editor := a.newMessageEditor(ctx, chatID, messageID, "provisioning progress")
+func (a *application) updateOperationProgress(
+	ctx context.Context,
+	chatID int64,
+	messageID int,
+	action string,
+	label string,
+) {
+	editor := a.newMessageEditor(ctx, chatID, messageID, label)
+	interval := a.progressEvery
+	if interval <= 0 {
+		interval = progressInterval
+	}
 	startedAt := time.Now()
-	ticker := time.NewTicker(progressInterval)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
@@ -163,14 +173,22 @@ func (a *application) updateProvisionProgress(ctx context.Context, chatID int64,
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			rolls := int(now.Sub(startedAt)/progressInterval) + 1
-			editor.Update(fmt.Sprintf(
-				"Please wait while kitty is rolling. %s %d rolls",
-				clocks[(rolls-1)%len(clocks)],
-				rolls,
-			))
+			rolls := int64(now.Sub(startedAt)/time.Second) + 1
+			editor.Update(operationProgressText(action, rolls))
 		}
 	}
+}
+
+func operationProgressText(action string, rolls int64) string {
+	if rolls < 1 {
+		rolls = 1
+	}
+	return fmt.Sprintf(
+		"Please wait while kitty is %s. %s %d rolls",
+		action,
+		clocks[rolls%int64(len(clocks))],
+		rolls,
+	)
 }
 
 func telegramRetryDelay(err error) time.Duration {

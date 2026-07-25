@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -33,6 +34,13 @@ func TestVPNLifecycleFromApplyThroughSSHPullAndDestroy(t *testing.T) {
 	applyCall := make(chan struct{}, 1)
 	pullCall := make(chan int64, 1)
 	destroyCall := make(chan struct{}, 1)
+	destroyRelease := make(chan struct{})
+	var destroyReleaseOnce sync.Once
+	releaseDestroy := func() {
+		destroyReleaseOnce.Do(func() { close(destroyRelease) })
+	}
+	t.Cleanup(releaseDestroy)
+	app.progressEvery = 5 * time.Millisecond
 	app.terraform = func(
 		ctx context.Context,
 		chatID int64,
@@ -44,6 +52,7 @@ func TestVPNLifecycleFromApplyThroughSSHPullAndDestroy(t *testing.T) {
 			applyCall <- struct{}{}
 		case "destroy":
 			destroyCall <- struct{}{}
+			<-destroyRelease
 		default:
 			t.Errorf("unexpected Terraform command: %#v", args)
 		}
@@ -85,6 +94,8 @@ func TestVPNLifecycleFromApplyThroughSSHPullAndDestroy(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Terraform destroy was not called")
 	}
+	waitForEditedText(t, telegram, "kitty is unrolling")
+	releaseDestroy()
 	waitForNoSession(t, app, chatID)
 }
 
@@ -265,4 +276,22 @@ func waitForNoSession(t *testing.T, app *application, chatID int64) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatalf("chat %d session was not removed", chatID)
+}
+
+func waitForEditedText(t *testing.T, telegram *fakeTelegram, fragment string) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		telegram.mu.Lock()
+		for _, request := range telegram.requests {
+			edit, ok := request.(tgbotapi.EditMessageTextConfig)
+			if ok && strings.Contains(edit.Text, fragment) {
+				telegram.mu.Unlock()
+				return
+			}
+		}
+		telegram.mu.Unlock()
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("no edited message contained %q", fragment)
 }

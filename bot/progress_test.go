@@ -181,6 +181,21 @@ func TestTelegramRetryDelay(t *testing.T) {
 	}
 }
 
+func TestOperationProgressTextShowsClockAndRolls(t *testing.T) {
+	tests := []struct {
+		rolls int64
+		want  string
+	}{
+		{rolls: 1, want: "Please wait while kitty is unrolling. 🕐 1 rolls"},
+		{rolls: 2, want: "Please wait while kitty is unrolling. 🕑 2 rolls"},
+	}
+	for _, test := range tests {
+		if got := operationProgressText("unrolling", test.rolls); got != test.want {
+			t.Fatalf("progress text = %q, want %q", got, test.want)
+		}
+	}
+}
+
 func receiveEdit(t *testing.T, edits <-chan editRecord) editRecord {
 	t.Helper()
 	select {
