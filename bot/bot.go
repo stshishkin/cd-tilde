@@ -36,8 +36,9 @@ const (
 	defaultVPNDuration = 10 * time.Minute
 	provisionTimeout   = 20 * time.Minute
 	destroyTimeout     = 15 * time.Minute
-	progressInterval   = 5 * time.Second
-	countdownInterval  = 10 * time.Second
+	progressInterval   = 1 * time.Second
+	countdownInterval  = 1 * time.Second
+	maxConcurrentEdits = 8
 )
 
 var clocks = [...]string{"🕛", "🕐", "🕑", "🕒", "🕓", "🕔", "🕕", "🕖", "🕗", "🕘", "🕙", "🕚"}
@@ -73,6 +74,7 @@ type application struct {
 	sshPrivateKey string
 	pullConfig    configPuller
 	terraform     terraformRunner
+	editSlots     chan struct{}
 
 	mu       sync.Mutex
 	sessions map[int64]*vpnSession
@@ -94,6 +96,7 @@ func newApplication(bot telegramSender, ownerID int64, terraformDir, sshPrivateK
 		terraformDir:  terraformDir,
 		sshPrivateKey: sshPrivateKey,
 		sessions:      make(map[int64]*vpnSession),
+		editSlots:     make(chan struct{}, maxConcurrentEdits),
 	}
 	app.terraform = app.runTerraform
 	app.pullConfig = app.pullVPNConfig
@@ -245,7 +248,7 @@ func (a *application) beginProvisioning(chatID int64, duration time.Duration) bo
 func (a *application) provision(ctx context.Context, done chan struct{}, chatID int64, duration time.Duration) {
 	defer close(done)
 
-	progress, err := a.bot.Send(tgbotapi.NewMessage(chatID, "Please wait while kitty is rolling. 🕛"))
+	progress, err := a.bot.Send(tgbotapi.NewMessage(chatID, "Please wait while kitty is rolling. 🕛 1 roll"))
 	if err != nil {
 		log.Printf("send provisioning message to chat %d: %v", chatID, err)
 		a.resetProvisioning(chatID)
@@ -263,6 +266,9 @@ func (a *application) provision(ctx context.Context, done chan struct{}, chatID 
 		a.deleteMessage(chatID, cat.MessageID)
 		return
 	}
+	progressContext, stopProgress := context.WithCancel(ctx)
+	defer stopProgress()
+	go a.updateProvisionProgress(progressContext, chatID, progress.MessageID)
 
 	args := []string{
 		"apply",
@@ -295,6 +301,7 @@ func (a *application) provision(ctx context.Context, done chan struct{}, chatID 
 		a.failProvisioning(chatID, "Could not send the VPN configuration; cleaning up.")
 		return
 	}
+	stopProgress()
 	a.activate(chatID)
 }
 
@@ -374,6 +381,7 @@ func (a *application) countdown(ctx context.Context, chatID int64, duration time
 	deadline := time.Now().Add(duration)
 	timer := time.NewTimer(duration)
 	ticker := time.NewTicker(countdownInterval)
+	editor := a.newMessageEditor(ctx, chatID, a.countdownMessage(chatID), "countdown")
 	defer timer.Stop()
 	defer ticker.Stop()
 
@@ -393,14 +401,13 @@ func (a *application) countdown(ctx context.Context, chatID int64, duration time
 			if messageID == 0 {
 				continue
 			}
-			edit := tgbotapi.NewEditMessageText(
-				chatID,
-				messageID,
-				fmt.Sprintf("VPN will be available for %s %s", clocks[int(now.Unix())%len(clocks)], formatDuration(remaining)),
+			editor.Update(
+				fmt.Sprintf(
+					"VPN will be available for %s %s",
+					clocks[int(now.Unix())%len(clocks)],
+					formatDuration(remaining),
+				),
 			)
-			if _, err := a.bot.Send(edit); err != nil {
-				log.Printf("update countdown for chat %d: %v", chatID, err)
-			}
 		}
 	}
 }
@@ -552,45 +559,15 @@ func (a *application) deleteMessage(chatID int64, messageID int) {
 
 func (a *application) runTerraform(
 	ctx context.Context,
-	chatID int64,
-	messageID int,
+	_ int64,
+	_ int,
 	args []string,
 ) (int, error) {
 	command := exec.CommandContext(ctx, "terraform", args...)
 	command.Dir = a.terraformDir
 	command.Stdout = os.Stdout
 	command.Stderr = os.Stderr
-	if err := command.Start(); err != nil {
-		return 0, err
-	}
-
-	done := make(chan error, 1)
-	go func() {
-		done <- command.Wait()
-	}()
-
-	ticker := time.NewTicker(progressInterval)
-	defer ticker.Stop()
-	rolls := 1
-	for {
-		select {
-		case err := <-done:
-			return rolls, err
-		case <-ticker.C:
-			rolls++
-			if messageID == 0 {
-				continue
-			}
-			edit := tgbotapi.NewEditMessageText(
-				chatID,
-				messageID,
-				fmt.Sprintf("Please wait while kitty is rolling. %s %d rolls", clocks[rolls%len(clocks)], rolls),
-			)
-			if _, err := a.bot.Send(edit); err != nil {
-				log.Printf("update terraform progress for chat %d: %v", chatID, err)
-			}
-		}
-	}
+	return 1, command.Run()
 }
 
 func formatDuration(duration time.Duration) string {
